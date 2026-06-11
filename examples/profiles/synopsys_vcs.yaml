@@ -1,0 +1,33 @@
+name: synopsys_vcs
+version: "2023.09"
+description: "Synopsys VCS - Verilog Compiler Simulator"
+
+tools:
+  vcs:
+    path: /eda/synopsys/vcs/2023.09/bin
+    executable: vcs
+  verdi:
+    path: /eda/synopsys/verdi/2023.09/bin
+    executable: verdi
+
+environment:
+  VCS_HOME: /eda/synopsys/vcs/2023.09
+  VERDI_HOME: /eda/synopsys/verdi/2023.09
+  PATH:
+    prepend:
+      - /eda/synopsys/vcs/2023.09/bin
+      - /eda/synopsys/verdi/2023.09/bin
+  LD_LIBRARY_PATH:
+    prepend:
+      - /eda/synopsys/vcs/2023.09/lib
+
+license:
+  type: synopsyslmd
+  server: license-srv.company.com
+  port: 27000
+  vendor_daemon_port: 27001
+  feature: VCS
+  env_var: SNPSLMD_LICENSE_FILE
+  value: "27000@license-srv.company.com"
+
+dependencies: []

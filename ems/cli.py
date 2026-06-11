@@ -1,0 +1,555 @@
+from __future__ import annotations
+"""EMS CLI — EDA Profile Management System."""
+import os
+import sys
+from pathlib import Path
+
+import click
+from rich.console import Console
+from rich.table import Table
+from rich.panel import Panel
+from rich.text import Text
+from rich.tree import Tree
+from rich import box
+
+from . import __version__
+from .profile import Profile, parse_profile
+from .manager import (
+    discover_profiles, find_profile, resolve_dependencies,
+    get_loaded_profiles, get_profile_dirs,
+)
+from .environment import generate_load_script, generate_unload_script
+from .checker import check_profile, ProfileCheckReport, CheckResult
+from .shell import get_shell_init
+from .config import load_config, save_config, get_config_path
+
+console = Console(stderr=True)
+stdout_console = Console()
+
+
+LEVEL_COLORS = {
+    "system": "bright_blue",
+    "project": "bright_yellow",
+    "user": "bright_green",
+}
+
+LEVEL_ICONS = {
+    "system": "🖥️ ",
+    "project": "📁",
+    "user": "👤",
+}
+
+
+@click.group(invoke_without_command=True)
+@click.version_option(version=__version__, prog_name="ems")
+@click.pass_context
+def cli(ctx: click.Context) -> None:
+    """EMS — EDA Profile Management System.
+    
+    Manage EDA tool environments with YAML profiles.
+    Similar to 'module load' but designed for EDA workflows.
+    """
+    if ctx.invoked_subcommand is None:
+        click.echo(ctx.get_help())
+
+
+@cli.command("list")
+@click.option("--level", "-l", type=click.Choice(["system", "project", "user", "all"]),
+              default="all", help="Filter by profile level.")
+def list_profiles(level: str) -> None:
+    """List all available profiles."""
+    profiles = discover_profiles()
+    loaded = get_loaded_profiles()
+
+    if not profiles:
+        console.print("[dim]No profiles found. Run 'ems init' to set up project profiles.[/dim]")
+        console.print()
+        _print_search_paths()
+        return
+
+    table = Table(
+        title="📦 Available Profiles",
+        box=box.ROUNDED,
+        show_lines=False,
+        title_style="bold bright_white",
+        border_style="dim",
+    )
+    table.add_column("Status", width=3, justify="center")
+    table.add_column("Name", style="bold")
+    table.add_column("Version", style="dim")
+    table.add_column("Level", width=10)
+    table.add_column("Description", style="dim italic")
+
+    for name, profile in sorted(profiles.items()):
+        if level != "all" and profile.level != level:
+            continue
+
+        status = "[bold green]●[/]" if name in loaded else "[dim]○[/]"
+        level_color = LEVEL_COLORS.get(profile.level, "white")
+        level_icon = LEVEL_ICONS.get(profile.level, "")
+        level_text = f"{level_icon} [{level_color}]{profile.level}[/]"
+
+        table.add_row(
+            status,
+            name,
+            profile.version or "-",
+            level_text,
+            profile.description or "-",
+        )
+
+    console.print(table)
+    console.print(f"\n  [dim]Showing {len(profiles)} profile(s). "
+                  f"Loaded: {len(loaded)}[/dim]")
+
+
+@cli.command("show")
+@click.argument("name")
+def show_profile(name: str) -> None:
+    """Show detailed information about a profile."""
+    profile = find_profile(name)
+    if not profile:
+        console.print(f"[red]✗ Profile '{name}' not found.[/red]")
+        raise SystemExit(1)
+
+    level_color = LEVEL_COLORS.get(profile.level, "white")
+
+    # Header
+    header = Text()
+    header.append(f"{profile.name}", style="bold bright_white")
+    if profile.version:
+        header.append(f" v{profile.version}", style="dim")
+    header.append(f"\n{profile.description}", style="italic")
+
+    console.print(Panel(
+        header,
+        title=f"{LEVEL_ICONS.get(profile.level, '')} [{level_color}]{profile.level}[/] profile",
+        border_style=level_color,
+        box=box.ROUNDED,
+    ))
+
+    # Source file
+    console.print(f"  [dim]Source:[/] {profile.source_path}")
+    console.print()
+
+    # Tools
+    if profile.tools:
+        tree = Tree("🔧 [bold]Tools[/bold]")
+        for tool in profile.tools:
+            branch = tree.add(f"[cyan]{tool.name}[/cyan]")
+            branch.add(f"[dim]Path:[/dim] {tool.path}")
+            if tool.executable:
+                branch.add(f"[dim]Executable:[/dim] {tool.executable}")
+        console.print(tree)
+        console.print()
+
+    # Environment Variables
+    if profile.env_vars:
+        tree = Tree("🌍 [bold]Environment Variables[/bold]")
+        for var in profile.env_vars:
+            if var.value is not None:
+                tree.add(f"[yellow]{var.name}[/yellow] = [dim]{var.value}[/dim]")
+            else:
+                branch = tree.add(f"[yellow]{var.name}[/yellow]")
+                for p in var.prepend:
+                    branch.add(f"[green]+ prepend:[/green] [dim]{p}[/dim]")
+                for p in var.append:
+                    branch.add(f"[blue]+ append:[/blue] [dim]{p}[/dim]")
+        console.print(tree)
+        console.print()
+
+    # License
+    if profile.license:
+        lic = profile.license
+        tree = Tree("🔑 [bold]License[/bold]")
+        tree.add(f"[dim]Type:[/dim] {lic.type}")
+        tree.add(f"[dim]Server:[/dim] {lic.server}:{lic.port}")
+        if lic.vendor_daemon_port:
+            tree.add(f"[dim]Vendor Port:[/dim] {lic.vendor_daemon_port}")
+        tree.add(f"[dim]Env Var:[/dim] {lic.env_var} = {lic.value}")
+        if lic.feature:
+            tree.add(f"[dim]Feature:[/dim] {lic.feature}")
+        console.print(tree)
+        console.print()
+
+    # Dependencies
+    if profile.dependencies:
+        tree = Tree("🔗 [bold]Dependencies[/bold]")
+        for dep in profile.dependencies:
+            tree.add(f"[magenta]{dep}[/magenta]")
+        console.print(tree)
+
+
+@cli.command("load")
+@click.argument("names", nargs=-1, required=True)
+@click.option("--shell", "-s", default="bash", help="Target shell.")
+@click.option("--dry-run", is_flag=True, help="Show what would be done.")
+def load_profiles(names: tuple[str, ...], shell: str, dry_run: bool) -> None:
+    """Load one or more profiles into the current shell."""
+    all_profiles = discover_profiles()
+    loaded = get_loaded_profiles()
+    to_load: list[Profile] = []
+
+    for name in names:
+        profile = all_profiles.get(name)
+        if not profile:
+            console.print(f"[red]✗ Profile '{name}' not found.[/red]")
+            raise SystemExit(1)
+
+        if name in loaded:
+            console.print(f"[yellow]⚠ Profile '{name}' is already loaded.[/yellow]")
+            continue
+
+        try:
+            deps = resolve_dependencies(profile, all_profiles)
+            for dep in deps:
+                if dep.name not in [p.name for p in to_load] and dep.name not in loaded:
+                    to_load.append(dep)
+        except ValueError as e:
+            console.print(f"[red]✗ {e}[/red]")
+            raise SystemExit(1)
+
+    if not to_load:
+        return
+
+    script = generate_load_script(to_load, shell)
+
+    if dry_run:
+        console.print(Panel(script, title="Dry Run", border_style="yellow"))
+    else:
+        # Output to stdout for eval
+        print(script)
+        for p in to_load:
+            console.print(f"[green]✓ Loaded:[/green] {p.name}")
+
+
+@cli.command("unload")
+@click.argument("names", nargs=-1, required=True)
+@click.option("--shell", "-s", default="bash", help="Target shell.")
+def unload_profiles(names: tuple[str, ...], shell: str) -> None:
+    """Unload one or more profiles from the current shell."""
+    all_profiles = discover_profiles()
+    loaded = get_loaded_profiles()
+    to_unload: list[Profile] = []
+
+    for name in names:
+        if name not in loaded:
+            console.print(f"[yellow]⚠ Profile '{name}' is not loaded.[/yellow]")
+            continue
+        profile = all_profiles.get(name)
+        if profile:
+            to_unload.append(profile)
+
+    if not to_unload:
+        return
+
+    script = generate_unload_script(to_unload, shell)
+    print(script)
+    for p in to_unload:
+        console.print(f"[red]✗ Unloaded:[/red] {p.name}")
+
+
+@cli.command("loaded")
+def loaded_profiles() -> None:
+    """Show currently loaded profiles."""
+    loaded = get_loaded_profiles()
+    if not loaded:
+        console.print("[dim]No profiles currently loaded.[/dim]")
+        return
+
+    all_profiles = discover_profiles()
+
+    table = Table(
+        title="🔋 Loaded Profiles",
+        box=box.ROUNDED,
+        border_style="dim",
+        title_style="bold bright_white",
+    )
+    table.add_column("#", style="dim", width=3)
+    table.add_column("Name", style="bold")
+    table.add_column("Version", style="dim")
+    table.add_column("Level")
+    table.add_column("Description", style="dim italic")
+
+    for i, name in enumerate(loaded, 1):
+        profile = all_profiles.get(name)
+        if profile:
+            level_color = LEVEL_COLORS.get(profile.level, "white")
+            table.add_row(
+                str(i),
+                name,
+                profile.version or "-",
+                f"[{level_color}]{profile.level}[/]",
+                profile.description or "-",
+            )
+        else:
+            table.add_row(str(i), name, "-", "[red]unknown[/]", "Profile definition not found")
+
+    console.print(table)
+
+
+@cli.command("check")
+@click.argument("names", nargs=-1)
+@click.option("--timeout", "-t", default=3.0, help="License check timeout in seconds.")
+@click.option("--all", "check_all", is_flag=True, help="Check all profiles.")
+def check(names: tuple[str, ...], timeout: float, check_all: bool) -> None:
+    """Run health checks on profiles.
+    
+    Validates tool paths and license server connectivity.
+    """
+    all_profiles = discover_profiles()
+
+    if check_all:
+        targets = list(all_profiles.values())
+    elif names:
+        targets = []
+        for name in names:
+            profile = all_profiles.get(name)
+            if not profile:
+                console.print(f"[red]✗ Profile '{name}' not found.[/red]")
+                raise SystemExit(1)
+            targets.append(profile)
+    else:
+        # Check loaded profiles
+        loaded = get_loaded_profiles()
+        if not loaded:
+            console.print("[dim]No profiles specified or loaded. Use --all or specify profile names.[/dim]")
+            return
+        targets = [all_profiles[n] for n in loaded if n in all_profiles]
+
+    has_failure = False
+
+    for profile in targets:
+        report = check_profile(profile, timeout)
+        _print_check_report(report)
+        if not report.passed:
+            has_failure = True
+
+    if has_failure:
+        raise SystemExit(1)
+
+
+def _print_check_report(report: ProfileCheckReport) -> None:
+    """Pretty-print a health check report."""
+    status_icon = "[green]✓[/]" if report.passed else "[red]✗[/]"
+    title = f"{status_icon} {report.profile_name} — {report.passed_count}/{report.total} checks passed"
+
+    table = Table(box=box.SIMPLE, show_header=True, border_style="dim")
+    table.add_column("Status", width=3, justify="center")
+    table.add_column("Category", style="dim", width=12)
+    table.add_column("Target")
+    table.add_column("Message")
+
+    for result in report.results:
+        icon = "[green]✓[/]" if result.passed else (
+            "[red]✗[/]" if result.severity == "error" else "[yellow]⚠[/]"
+        )
+        msg_style = "" if result.passed else (
+            "red" if result.severity == "error" else "yellow"
+        )
+        msg_text = f"[{msg_style}]{result.message}[/]" if msg_style else result.message
+        table.add_row(
+            icon,
+            result.category,
+            result.target,
+            msg_text,
+        )
+
+    console.print(Panel(table, title=title, border_style="green" if report.passed else "red"))
+    console.print()
+
+
+@cli.command("init")
+@click.option("--path", "-p", default=".", help="Project root path.")
+def init_project(path: str) -> None:
+    """Initialize .ems/ directory for a project."""
+    project_root = Path(path).resolve()
+    ems_dir = project_root / ".ems" / "profiles"
+
+    if ems_dir.exists():
+        console.print(f"[yellow]⚠ .ems/profiles/ already exists at {project_root}[/yellow]")
+        return
+
+    ems_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create a sample profile
+    sample = project_root / ".ems" / "profiles" / "example.yaml"
+    sample.write_text('''# Example EDA Profile
+# Rename this file and customize for your EDA tools
+name: example_tool
+version: "1.0"
+description: "Example EDA tool profile"
+
+tools:
+  example:
+    path: /opt/eda/example/bin
+    executable: example
+
+environment:
+  EXAMPLE_HOME: /opt/eda/example
+  PATH:
+    prepend:
+      - /opt/eda/example/bin
+
+license:
+  type: flexlm
+  server: license.example.com
+  port: 27000
+  env_var: LM_LICENSE_FILE
+  value: "27000@license.example.com"
+
+dependencies: []
+''')
+
+    console.print(f"[green]✓ Initialized .ems/ at {project_root}[/green]")
+    console.print(f"  [dim]Created sample profile: .ems/profiles/example.yaml[/dim]")
+    console.print(f"  [dim]Edit the sample or add your own .yaml files.[/dim]")
+
+
+@cli.command("search")
+@click.argument("keyword")
+def search_profiles(keyword: str) -> None:
+    """Search profiles by name or description."""
+    profiles = discover_profiles()
+    keyword_lower = keyword.lower()
+
+    matches = {
+        name: p for name, p in profiles.items()
+        if keyword_lower in name.lower() or keyword_lower in (p.description or "").lower()
+    }
+
+    if not matches:
+        console.print(f"[dim]No profiles matching '{keyword}'.[/dim]")
+        return
+
+    table = Table(
+        title=f"🔍 Search: '{keyword}'",
+        box=box.ROUNDED,
+        border_style="dim",
+    )
+    table.add_column("Name", style="bold")
+    table.add_column("Version", style="dim")
+    table.add_column("Level")
+    table.add_column("Description", style="dim italic")
+
+    for name, profile in sorted(matches.items()):
+        level_color = LEVEL_COLORS.get(profile.level, "white")
+        table.add_row(
+            name,
+            profile.version or "-",
+            f"[{level_color}]{profile.level}[/]",
+            profile.description or "-",
+        )
+
+    console.print(table)
+
+
+@cli.command("shell-init")
+@click.argument("shell", type=click.Choice(["bash", "zsh", "fish"]))
+def shell_init(shell: str) -> None:
+    """Output shell initialization script.
+    
+    Usage: eval "$(ems shell-init bash)"
+    """
+    print(get_shell_init(shell))
+
+
+@cli.command("config")
+@click.option("--show", "action", flag_value="show", default=True, help="Show current config.")
+@click.option("--set", "action", flag_value="set", help="Set a config value.")
+@click.option("--key", "-k", help="Config key.")
+@click.option("--value", "-v", "val", help="Config value.")
+def config_cmd(action: str, key: str, val: str) -> None:
+    """Show or modify EMS configuration."""
+    config = load_config()
+
+    if action == "set" and key and val:
+        config[key] = val
+        save_config(config)
+        console.print(f"[green]✓ Set {key} = {val}[/green]")
+    else:
+        console.print(Panel.fit(
+            "\n".join(f"[cyan]{k}[/]: {v}" for k, v in config.items()),
+            title=f"⚙️  Config ({get_config_path()})",
+            border_style="dim",
+        ))
+
+
+@cli.command("create")
+@click.argument("name")
+@click.option("--level", "-l", type=click.Choice(["project", "user"]),
+              default="user", help="Profile level.")
+def create_profile(name: str, level: str) -> None:
+    """Create a new profile interactively."""
+    # Determine target directory
+    if level == "project":
+        from .manager import _find_project_root
+        project_root = _find_project_root()
+        if not project_root:
+            console.print("[red]✗ No .ems/ directory found. Run 'ems init' first.[/red]")
+            raise SystemExit(1)
+        target_dir = project_root / ".ems" / "profiles"
+    else:
+        target_dir = Path.home() / ".ems" / "profiles"
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_file = target_dir / f"{name}.yaml"
+
+    if target_file.exists():
+        console.print(f"[red]✗ Profile '{name}' already exists at {target_file}[/red]")
+        raise SystemExit(1)
+
+    # Interactive prompts
+    version = click.prompt("Version", default="1.0")
+    description = click.prompt("Description", default="")
+    tool_path = click.prompt("Tool base path", default=f"/opt/eda/{name}")
+    executable = click.prompt("Main executable", default=name)
+    lic_server = click.prompt("License server (empty to skip)", default="")
+    lic_port = click.prompt("License port", default="27000") if lic_server else "27000"
+
+    # Generate YAML
+    import yaml
+    profile_data = {
+        "name": name,
+        "version": version,
+        "description": description,
+        "tools": {
+            name: {
+                "path": f"{tool_path}/bin",
+                "executable": executable,
+            }
+        },
+        "environment": {
+            f"{name.upper()}_HOME": tool_path,
+            "PATH": {"prepend": [f"{tool_path}/bin"]},
+        },
+        "dependencies": [],
+    }
+
+    if lic_server:
+        profile_data["license"] = {
+            "type": "flexlm",
+            "server": lic_server,
+            "port": int(lic_port),
+            "env_var": "LM_LICENSE_FILE",
+            "value": f"{lic_port}@{lic_server}",
+        }
+
+    with open(target_file, 'w') as f:
+        yaml.dump(profile_data, f, default_flow_style=False, sort_keys=False)
+
+    console.print(f"[green]✓ Created profile: {target_file}[/green]")
+
+
+def _print_search_paths() -> None:
+    """Print where EMS looks for profiles."""
+    tree = Tree("📂 [bold]Profile search paths[/bold]")
+    for level, path in get_profile_dirs():
+        exists = path.is_dir()
+        status = "[green]✓[/]" if exists else "[dim]✗[/]"
+        level_color = LEVEL_COLORS.get(level, "white")
+        tree.add(f"{status} [{level_color}]{level}[/]: {path}")
+    console.print(tree)
+
+
+if __name__ == "__main__":
+    cli()

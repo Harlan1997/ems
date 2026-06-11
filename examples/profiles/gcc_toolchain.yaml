@@ -1,0 +1,22 @@
+name: gcc_toolchain
+version: "12.2.0"
+description: "GCC Toolchain (dependency for VCS/Xcelium)"
+
+tools:
+  gcc:
+    path: /opt/gcc/12.2.0/bin
+    executable: gcc
+  g++:
+    path: /opt/gcc/12.2.0/bin
+    executable: g++
+
+environment:
+  GCC_HOME: /opt/gcc/12.2.0
+  PATH:
+    prepend:
+      - /opt/gcc/12.2.0/bin
+  LD_LIBRARY_PATH:
+    prepend:
+      - /opt/gcc/12.2.0/lib64
+
+dependencies: []
