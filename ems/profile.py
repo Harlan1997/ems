@@ -40,7 +40,7 @@ class Profile:
     name: str
     version: str = ""
     description: str = ""
-    level: str = "user"  # system | project | user
+    level: str = "user"  # system | team | project | user
     source_path: str = ""
     tools: list[ToolEntry] = field(default_factory=list)
     env_vars: list[EnvVar] = field(default_factory=list)

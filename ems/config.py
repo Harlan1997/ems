@@ -7,6 +7,8 @@ import os
 
 DEFAULT_CONFIG = {
     "default_shell": "bash",
+    "system_profile_dir": "",
+    "team_profile_dir": "",
     "license_check_timeout": 3.0,
     "color_output": True,
     "verbose": False,

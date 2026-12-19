@@ -15,8 +15,15 @@ from rich import box
 from . import __version__
 from .profile import Profile, parse_profile
 from .manager import (
-    discover_profiles, find_profile, resolve_dependencies,
-    get_loaded_profiles, get_profile_dirs,
+    PROFILE_LEVELS,
+    discover_profiles,
+    find_profile,
+    get_loaded_profiles,
+    get_profile_dirs,
+    get_team_profile_dirs,
+    get_user_profile_dir,
+    has_configured_team_dir,
+    resolve_dependencies,
 )
 from .environment import generate_load_script, generate_unload_script
 from .checker import check_profile, ProfileCheckReport, CheckResult
@@ -37,12 +44,14 @@ def _resolve_shell(shell: str | None) -> str:
 
 LEVEL_COLORS = {
     "system": "bright_blue",
+    "team": "bright_cyan",
     "project": "bright_yellow",
     "user": "bright_green",
 }
 
 LEVEL_ICONS = {
     "system": "🖥️ ",
+    "team": "👥",
     "project": "📁",
     "user": "👤",
 }
@@ -62,7 +71,7 @@ def cli(ctx: click.Context) -> None:
 
 
 @cli.command("list")
-@click.option("--level", "-l", type=click.Choice(["system", "project", "user", "all"]),
+@click.option("--level", "-l", type=click.Choice([*PROFILE_LEVELS, "all"]),
               default="all", help="Filter by profile level.")
 def list_profiles(level: str) -> None:
     """List all available profiles."""
@@ -88,9 +97,11 @@ def list_profiles(level: str) -> None:
     table.add_column("Level", width=10)
     table.add_column("Description", style="dim italic")
 
+    shown_count = 0
     for name, profile in sorted(profiles.items()):
         if level != "all" and profile.level != level:
             continue
+        shown_count += 1
 
         status = "[bold green]●[/]" if name in loaded else "[dim]○[/]"
         level_color = LEVEL_COLORS.get(profile.level, "white")
@@ -106,7 +117,7 @@ def list_profiles(level: str) -> None:
         )
 
     console.print(table)
-    console.print(f"\n  [dim]Showing {len(profiles)} profile(s). "
+    console.print(f"\n  [dim]Showing {shown_count} profile(s). "
                   f"Loaded: {len(loaded)}[/dim]")
 
 
@@ -386,21 +397,28 @@ def _print_check_report(report: ProfileCheckReport) -> None:
 
 
 @cli.command("init")
-@click.option("--path", "-p", default=".", help="Project root path.")
-def init_project(path: str) -> None:
-    """Initialize .ems/ directory for a project."""
-    project_root = Path(path).resolve()
-    ems_dir = project_root / ".ems" / "profiles"
+@click.option("--path", "-p", default=".", help="Project root or team profile directory path.")
+@click.option("--level", "-l", type=click.Choice(["project", "team"]),
+              default="project", help="Initialize project (.ems/profiles) or team profile directory.")
+@click.option("--register", is_flag=True,
+              help="For --level team, save this path as team_profile_dir in EMS config.")
+def init_project(path: str, level: str, register: bool) -> None:
+    """Initialize profile directory for a project or team."""
+    target_root = Path(path).expanduser().resolve()
 
-    if ems_dir.exists():
-        console.print(f"[yellow]⚠ .ems/profiles/ already exists at {project_root}[/yellow]")
-        return
+    if level == "team":
+        ems_dir = target_root
+    else:
+        ems_dir = target_root / ".ems" / "profiles"
 
+    sample = ems_dir / "example.yaml"
+    already_existed = ems_dir.exists() and any(ems_dir.glob("*.y*ml"))
     ems_dir.mkdir(parents=True, exist_ok=True)
 
-    # Create a sample profile
-    sample = project_root / ".ems" / "profiles" / "example.yaml"
-    sample.write_text('''# Example EDA Profile
+    if already_existed:
+        console.print(f"[yellow]⚠ Profiles already exist at {ems_dir}[/yellow]")
+    else:
+        sample.write_text('''# Example EDA Profile
 # Rename this file and customize for your EDA tools
 name: example_tool
 version: "1.0"
@@ -426,10 +444,25 @@ license:
 
 dependencies: []
 ''')
+        if level == "team":
+            console.print(f"[green]✓ Initialized team profile directory at {ems_dir}[/green]")
+            console.print(f"  [dim]Created sample profile: {sample}[/dim]")
+        else:
+            console.print(f"[green]✓ Initialized .ems/ at {target_root}[/green]")
+            console.print(f"  [dim]Created sample profile: .ems/profiles/example.yaml[/dim]")
+            console.print(f"  [dim]Edit the sample or add your own .yaml files.[/dim]")
 
-    console.print(f"[green]✓ Initialized .ems/ at {project_root}[/green]")
-    console.print(f"  [dim]Created sample profile: .ems/profiles/example.yaml[/dim]")
-    console.print(f"  [dim]Edit the sample or add your own .yaml files.[/dim]")
+    if level == "team":
+        if register:
+            cfg = load_config()
+            cfg["team_profile_dir"] = str(ems_dir)
+            save_config(cfg)
+            console.print(f"[green]✓ Registered team_profile_dir = {ems_dir}[/green]")
+        else:
+            console.print(
+                f"  [dim]Share with team via 'export EMS_TEAM_DIR={ems_dir}' "
+                f"or 'ems config --set -k team_profile_dir -v {ems_dir}'[/dim]"
+            )
 
 
 @cli.command("search")
@@ -555,7 +588,7 @@ def config_cmd(action: str, key: str, val: str) -> None:
 
 @cli.command("create")
 @click.argument("name")
-@click.option("--level", "-l", type=click.Choice(["project", "user"]),
+@click.option("--level", "-l", type=click.Choice(["team", "project", "user"]),
               default="user", help="Profile level.")
 def create_profile(name: str, level: str) -> None:
     """Create a new profile interactively."""
@@ -567,8 +600,16 @@ def create_profile(name: str, level: str) -> None:
             console.print("[red]✗ No .ems/ directory found. Run 'ems init' first.[/red]")
             raise SystemExit(1)
         target_dir = project_root / ".ems" / "profiles"
+    elif level == "team":
+        if not has_configured_team_dir():
+            console.print(
+                "[red]✗ No team profile directory configured. "
+                "Set EMS_TEAM_DIR or run 'ems init --level team -p <dir> --register'.[/red]"
+            )
+            raise SystemExit(1)
+        target_dir = get_team_profile_dirs()[-1]
     else:
-        target_dir = Path.home() / ".ems" / "profiles"
+        target_dir = get_user_profile_dir()
 
     target_dir.mkdir(parents=True, exist_ok=True)
     target_file = target_dir / f"{name}.yaml"

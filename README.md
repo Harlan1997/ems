@@ -5,7 +5,7 @@ A CLI tool for managing EDA (Electronic Design Automation) tool environments, in
 ## Features
 
 - **YAML-based profiles** — Declarative configuration for EDA tools, env vars, and licenses
-- **Three-level hierarchy** — System → Project → User, with smart override semantics
+- **Four-level hierarchy** — System → Team → Project → User, with smart override semantics
 - **Dependency resolution** — Profiles can depend on other profiles (topological sort)
 - **Health checks** — Validate tool paths and license server connectivity
 - **Shell integration** — Works with bash, zsh, tcsh/csh, and fish via `eval`-based env modification
@@ -43,21 +43,25 @@ For fish shell, add to `~/.config/fish/config.fish`:
 ems shell-init fish | source
 ```
 
-### 2. Initialize a Project
+### 2. Initialize a Project or Team Directory
 
 ```bash
+# Project-level (.ems/profiles/ inside your project repo)
 cd /path/to/your/project
 ems init
-```
 
-This creates `.ems/profiles/` with a sample profile.
+# Team-level (shared NFS / Git directory across projects)
+ems init --level team -p /shared/eda/soc_team/profiles --register
+```
 
 ### 3. List Available Profiles
 
 ```bash
 ems list
-ems list --level user
+ems list --level system
+ems list --level team
 ems list --level project
+ems list --level user
 ```
 
 ### 4. Load / Unload Profiles
@@ -95,6 +99,7 @@ ems search simulator
 ```bash
 ems create my_new_tool              # interactive wizard (user level)
 ems create my_tool --level project  # project-level profile
+ems create my_tool --level team     # team-level shared profile
 ```
 
 ## Profile YAML Schema
@@ -142,37 +147,44 @@ dependencies:
   - gcc_toolchain
 ```
 
-## Three-Level Hierarchy
+## Four-Level Hierarchy
 
-EMS searches for profiles in three locations, with higher levels overriding lower ones:
+EMS searches for profiles in four locations, with higher levels overriding lower ones:
 
-| Level    | Path                         | Priority  | Use Case                        |
-|----------|------------------------------|-----------|----------------------------------|
-| System   | `/etc/ems/profiles/`         | Lowest    | Site-wide defaults (admin)       |
-| Project  | `<project>/.ems/profiles/`   | Medium    | Project-specific tool versions   |
-| User     | `~/.ems/profiles/`           | Highest   | Personal overrides               |
+| Level    | Default Path                 | Priority  | Use Case                                |
+|----------|------------------------------|-----------|-----------------------------------------|
+| System   | `/etc/ems/profiles/`         | Lowest    | Site-wide / server defaults (admin)     |
+| Team     | `/etc/ems/team/profiles/`    | Low-Mid   | Shared team/department baseline (NFS)   |
+| Project  | `<project>/.ems/profiles/`   | Mid-High  | Project-specific pinned tool versions   |
+| User     | `~/.ems/profiles/`           | Highest   | Personal temporary overrides            |
 
 If the same profile name exists at multiple levels, the highest-priority version wins. This means:
 
-- **Admins** set up system-wide defaults in `/etc/ems/profiles/`
-- **Projects** pin specific tool versions in `.ems/profiles/`
-- **Users** can override anything in `~/.ems/profiles/`
+- **Admins** set up server-wide defaults in `/etc/ems/profiles/` (or `system_profile_dir`)
+- **Teams** share common EDA baselines in a shared folder via `EMS_TEAM_DIR` or `team_profile_dir` (supports `:`-separated multiple team paths)
+- **Projects** pin exact tapeout tool versions in `<project>/.ems/profiles/`
+- **Users** can personally override anything in `~/.ems/profiles/`
 
-You can customize paths via environment variables:
+You can customize paths via environment variables or `ems config`:
 
 ```bash
 export EMS_SYSTEM_DIR=/custom/system/path
+export EMS_TEAM_DIR=/nfs/soc_team/ems/profiles:/nfs/ip_team/ems/profiles
 export EMS_USER_DIR=/custom/user/path
+
+# Or persist in ~/.ems/config.yaml:
+ems config --set -k team_profile_dir -v /nfs/soc_team/ems/profiles
 ```
 
 ## Environment Variables
 
-| Variable              | Description                              |
-|-----------------------|------------------------------------------|
-| `EMS_SYSTEM_DIR`      | Override system profile directory         |
-| `EMS_USER_DIR`        | Override user profile directory           |
-| `EMS_CONFIG`          | Override config file path                 |
-| `EMS_LOADED_PROFILES` | Tracks currently loaded profiles (auto)   |
+| Variable              | Description                                               |
+|-----------------------|-----------------------------------------------------------|
+| `EMS_SYSTEM_DIR`      | Override system profile directory                         |
+| `EMS_TEAM_DIR`        | Override team profile directory (`:`-separated supported) |
+| `EMS_USER_DIR`        | Override user profile directory                           |
+| `EMS_CONFIG`          | Override config file path                                 |
+| `EMS_LOADED_PROFILES` | Tracks currently loaded profiles (auto)                   |
 
 ## CLI Reference
 
