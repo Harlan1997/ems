@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 import os
+import sys
 
 from .profile import Profile, parse_profile
 
@@ -54,18 +55,17 @@ def discover_profiles() -> dict[str, Profile]:
     for level, profile_dir in get_profile_dirs():
         if not profile_dir.is_dir():
             continue
-        for yaml_file in sorted(profile_dir.glob("*.yaml")):
-            try:
-                profile = parse_profile(yaml_file, level=level)
-                profiles[profile.name] = profile
-            except Exception:
-                continue  # skip malformed profiles
-        for yml_file in sorted(profile_dir.glob("*.yml")):
-            try:
-                profile = parse_profile(yml_file, level=level)
-                profiles[profile.name] = profile
-            except Exception:
-                continue
+        for pattern in ("*.yaml", "*.yml"):
+            for yaml_file in sorted(profile_dir.glob(pattern)):
+                try:
+                    profile = parse_profile(yaml_file, level=level)
+                    profiles[profile.name] = profile
+                except Exception as exc:
+                    print(
+                        f"Warning: skipping malformed profile {yaml_file}: {exc}",
+                        file=sys.stderr,
+                    )
+                    continue
 
     return profiles
 

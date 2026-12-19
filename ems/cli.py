@@ -20,11 +20,19 @@ from .manager import (
 )
 from .environment import generate_load_script, generate_unload_script
 from .checker import check_profile, ProfileCheckReport, CheckResult
-from .shell import get_shell_init
+from .shell import SUPPORTED_SHELLS, get_shell_init
 from .config import load_config, save_config, get_config_path
 
 console = Console(stderr=True)
 stdout_console = Console()
+
+
+def _resolve_shell(shell: str | None) -> str:
+    """Resolve target shell from explicit option or config default."""
+    if shell:
+        return shell
+    cfg_shell = str(load_config().get("default_shell", "bash"))
+    return cfg_shell if cfg_shell in SUPPORTED_SHELLS else "bash"
 
 
 LEVEL_COLORS = {
@@ -181,10 +189,12 @@ def show_profile(name: str) -> None:
 
 @cli.command("load")
 @click.argument("names", nargs=-1, required=True)
-@click.option("--shell", "-s", default="bash", help="Target shell.")
+@click.option("--shell", "-s", type=click.Choice(list(SUPPORTED_SHELLS)),
+              default=None, help="Target shell (defaults to config default_shell or bash).")
 @click.option("--dry-run", is_flag=True, help="Show what would be done.")
-def load_profiles(names: tuple[str, ...], shell: str, dry_run: bool) -> None:
+def load_profiles(names: tuple[str, ...], shell: str | None, dry_run: bool) -> None:
     """Load one or more profiles into the current shell."""
+    target_shell = _resolve_shell(shell)
     all_profiles = discover_profiles()
     loaded = get_loaded_profiles()
     to_load: list[Profile] = []
@@ -211,7 +221,7 @@ def load_profiles(names: tuple[str, ...], shell: str, dry_run: bool) -> None:
     if not to_load:
         return
 
-    script = generate_load_script(to_load, shell)
+    script = generate_load_script(to_load, target_shell)
 
     if dry_run:
         console.print(Panel(script, title="Dry Run", border_style="yellow"))
@@ -224,28 +234,45 @@ def load_profiles(names: tuple[str, ...], shell: str, dry_run: bool) -> None:
 
 @cli.command("unload")
 @click.argument("names", nargs=-1, required=True)
-@click.option("--shell", "-s", default="bash", help="Target shell.")
-def unload_profiles(names: tuple[str, ...], shell: str) -> None:
+@click.option("--shell", "-s", type=click.Choice(list(SUPPORTED_SHELLS)),
+              default=None, help="Target shell (defaults to config default_shell or bash).")
+@click.option("--dry-run", is_flag=True, help="Show what would be done.")
+def unload_profiles(names: tuple[str, ...], shell: str | None, dry_run: bool) -> None:
     """Unload one or more profiles from the current shell."""
+    target_shell = _resolve_shell(shell)
     all_profiles = discover_profiles()
     loaded = get_loaded_profiles()
     to_unload: list[Profile] = []
+    unloading_names: set[str] = set()
 
     for name in names:
         if name not in loaded:
             console.print(f"[yellow]⚠ Profile '{name}' is not loaded.[/yellow]")
             continue
-        profile = all_profiles.get(name)
-        if profile:
-            to_unload.append(profile)
+        if name in unloading_names:
+            continue
+        profile = all_profiles.get(name) or Profile(name=name)
+        to_unload.append(profile)
+        unloading_names.add(name)
 
     if not to_unload:
         return
 
-    script = generate_unload_script(to_unload, shell)
-    print(script)
-    for p in to_unload:
-        console.print(f"[red]✗ Unloaded:[/red] {p.name}")
+    remaining_profiles = [
+        all_profiles[n] for n in loaded
+        if n not in unloading_names and n in all_profiles
+    ]
+    script = generate_unload_script(
+        to_unload,
+        target_shell,
+        remaining_profiles=remaining_profiles,
+    )
+    if dry_run:
+        console.print(Panel(script, title="Dry Run", border_style="yellow"))
+    else:
+        print(script)
+        for p in to_unload:
+            console.print(f"[red]✗ Unloaded:[/red] {p.name}")
 
 
 @cli.command("loaded")
@@ -444,13 +471,59 @@ def search_profiles(keyword: str) -> None:
 
 
 @cli.command("shell-init")
-@click.argument("shell", type=click.Choice(["bash", "zsh", "fish"]))
+@click.argument("shell", type=click.Choice(list(SUPPORTED_SHELLS)))
 def shell_init(shell: str) -> None:
     """Output shell initialization script.
-    
-    Usage: eval "$(ems shell-init bash)"
+
+    bash/zsh: eval "$(ems shell-init bash)"
+    tcsh/csh: eval "`\\ems shell-init tcsh`"
+    fish:     ems shell-init fish | source
     """
     print(get_shell_init(shell))
+
+
+@cli.command(
+    "_shell-eval",
+    hidden=True,
+    add_help_option=False,
+    context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
+)
+@click.argument("target_shell", type=click.Choice(list(SUPPORTED_SHELLS)))
+@click.argument("args", nargs=-1, type=click.UNPROCESSED)
+def shell_eval_bridge(target_shell: str, args: tuple[str, ...]) -> None:
+    """Internal bridge for csh/tcsh alias evaluation."""
+    has_help = "--help" in args or "-h" in args
+    has_dry_run = "--dry-run" in args
+    is_load_or_unload = bool(args) and args[0] in ("load", "unload")
+
+    forward_args = list(args)
+    if is_load_or_unload and not has_help:
+        has_explicit_shell = any(
+            a in ("--shell", "-s") or a.startswith("--shell=")
+            for a in forward_args
+        )
+        if not has_explicit_shell:
+            forward_args.extend(["--shell", target_shell])
+
+    is_eval_cmd = is_load_or_unload and not has_help and not has_dry_run
+
+    orig_stdout = sys.stdout
+    try:
+        if not is_eval_cmd:
+            sys.stdout = sys.stderr
+        rv = cli.main(args=forward_args, prog_name="ems", standalone_mode=False)
+        if isinstance(rv, int) and rv != 0:
+            raise SystemExit(rv)
+    except click.ClickException as exc:
+        exc.show(file=sys.stderr)
+        raise SystemExit(exc.exit_code)
+    except click.exceptions.Exit as exc:
+        raise SystemExit(exc.exit_code)
+    except click.Abort:
+        console.print("[red]Aborted![/red]")
+        raise SystemExit(1)
+    finally:
+        sys.stdout = orig_stdout
 
 
 @cli.command("config")
@@ -463,6 +536,12 @@ def config_cmd(action: str, key: str, val: str) -> None:
     config = load_config()
 
     if action == "set" and key and val:
+        if key == "default_shell" and val not in SUPPORTED_SHELLS:
+            console.print(
+                f"[red]✗ Invalid shell '{val}'. "
+                f"Supported: {', '.join(SUPPORTED_SHELLS)}[/red]"
+            )
+            raise SystemExit(1)
         config[key] = val
         save_config(config)
         console.print(f"[green]✓ Set {key} = {val}[/green]")

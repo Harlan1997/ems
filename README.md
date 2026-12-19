@@ -8,7 +8,7 @@ A CLI tool for managing EDA (Electronic Design Automation) tool environments, in
 - **Three-level hierarchy** — System → Project → User, with smart override semantics
 - **Dependency resolution** — Profiles can depend on other profiles (topological sort)
 - **Health checks** — Validate tool paths and license server connectivity
-- **Shell integration** — Works with bash, zsh, and fish via `eval`-based env modification
+- **Shell integration** — Works with bash, zsh, tcsh/csh, and fish via `eval`-based env modification
 - **Rich CLI output** — Beautiful tables, trees, and colored output via Rich
 
 ## Installation
@@ -25,10 +25,16 @@ pip install -e ".[dev]"
 
 ### 1. Shell Integration
 
-Add to your `~/.bashrc` (or `~/.zshrc`):
+Add to your `~/.bashrc` (or `~/.zshrc` with `zsh`):
 
 ```bash
 eval "$(ems shell-init bash)"
+```
+
+For tcsh / csh, add to `~/.tcshrc` (or `~/.cshrc`):
+
+```tcsh
+eval "`\ems shell-init tcsh`"
 ```
 
 For fish shell, add to `~/.config/fish/config.fish`:
