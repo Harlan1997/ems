@@ -2,6 +2,7 @@ from __future__ import annotations
 """Shell integration — generates shell init scripts."""
 
 SUPPORTED_SHELLS = ("bash", "zsh", "fish", "tcsh", "csh")
+EVAL_SUBCOMMANDS = ("load", "unload", "switch", "swap", "purge", "use", "unuse")
 
 BASH_INIT = r'''
 # EMS - EDA Profile Management System
@@ -10,7 +11,7 @@ BASH_INIT = r'''
 ems() {
     local cmd="${1:-}"
     case "$cmd" in
-        load|unload)
+        load|unload|switch|swap|purge|use|unuse)
             case " $* " in
                 *" --help "*|*" -h "*)
                     command ems "$@"
@@ -58,7 +59,7 @@ ZSH_INIT = r'''
 ems() {
     local cmd="${1:-}"
     case "$cmd" in
-        load|unload)
+        load|unload|switch|swap|purge|use|unuse)
             case " $* " in
                 *" --help "*|*" -h "*)
                     command ems "$@"
@@ -106,7 +107,7 @@ FISH_INIT = r'''
 function ems
     set -l cmd $argv[1]
     switch "$cmd"
-        case load unload
+        case load unload switch swap purge use unuse
             if contains -- --help $argv; or contains -- -h $argv
                 command ems $argv
                 return $status

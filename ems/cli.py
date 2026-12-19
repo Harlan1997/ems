@@ -16,18 +16,28 @@ from . import __version__
 from .profile import Profile, parse_profile
 from .manager import (
     PROFILE_LEVELS,
+    check_conflicts,
     discover_profiles,
+    expand_bundle_unloads,
     find_profile,
     get_loaded_profiles,
     get_profile_dirs,
     get_team_profile_dirs,
     get_user_profile_dir,
     has_configured_team_dir,
+    match_loaded_profiles,
     resolve_dependencies,
+    resolve_profile,
 )
-from .environment import generate_load_script, generate_unload_script
+from .environment import (
+    generate_load_script,
+    generate_switch_script,
+    generate_unload_script,
+    generate_unuse_script,
+    generate_use_script,
+)
 from .checker import check_profile, ProfileCheckReport, CheckResult
-from .shell import SUPPORTED_SHELLS, get_shell_init
+from .shell import EVAL_SUBCOMMANDS, SUPPORTED_SHELLS, get_shell_init
 from .config import load_config, save_config, get_config_path
 
 console = Console(stderr=True)
@@ -47,6 +57,7 @@ LEVEL_COLORS = {
     "team": "bright_cyan",
     "project": "bright_yellow",
     "user": "bright_green",
+    "use": "bright_magenta",
 }
 
 LEVEL_ICONS = {
@@ -54,7 +65,24 @@ LEVEL_ICONS = {
     "team": "👥",
     "project": "📁",
     "user": "👤",
+    "use": "📌",
 }
+
+
+def _count_tool_versions(profiles: dict[str, Profile]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for p in profiles.values():
+        counts[p.name] = counts.get(p.name, 0) + 1
+    return counts
+
+
+def _format_profile_tags(profile: Profile, tool_counts: dict[str, int]) -> str:
+    tags: list[str] = []
+    if profile.bundle:
+        tags.append("[magenta]bundle[/]")
+    elif profile.default and (profile.versioned_id or tool_counts.get(profile.name, 0) > 1):
+        tags.append("[cyan]default[/]")
+    return f" ({', '.join(tags)})" if tags else ""
 
 
 @click.group(invoke_without_command=True)
@@ -97,20 +125,23 @@ def list_profiles(level: str) -> None:
     table.add_column("Level", width=10)
     table.add_column("Description", style="dim italic")
 
+    tool_counts = _count_tool_versions(profiles)
     shown_count = 0
-    for name, profile in sorted(profiles.items()):
+    for pid, profile in sorted(profiles.items()):
         if level != "all" and profile.level != level:
             continue
         shown_count += 1
 
-        status = "[bold green]●[/]" if name in loaded else "[dim]○[/]"
+        is_loaded = pid in loaded or (not profile.versioned_id and profile.name in loaded)
+        status = "[bold green]●[/]" if is_loaded else "[dim]○[/]"
         level_color = LEVEL_COLORS.get(profile.level, "white")
         level_icon = LEVEL_ICONS.get(profile.level, "")
         level_text = f"{level_icon} [{level_color}]{profile.level}[/]"
+        label = f"{pid}{_format_profile_tags(profile, tool_counts)}"
 
         table.add_row(
             status,
-            name,
+            label,
             profile.version or "-",
             level_text,
             profile.description or "-",
@@ -119,6 +150,105 @@ def list_profiles(level: str) -> None:
     console.print(table)
     console.print(f"\n  [dim]Showing {shown_count} profile(s). "
                   f"Loaded: {len(loaded)}[/dim]")
+
+
+@cli.command("avail")
+@click.argument("pattern", required=False, default="")
+@click.option("--level", "-l", type=click.Choice([*PROFILE_LEVELS, "all"]),
+              default="all", help="Filter by profile level.")
+def avail_profiles(pattern: str, level: str) -> None:
+    """Show available tools, versions, and bundles (like 'module avail')."""
+    profiles = discover_profiles()
+    loaded = get_loaded_profiles()
+
+    if not profiles:
+        console.print("[dim]No profiles available.[/dim]")
+        _print_search_paths()
+        return
+
+    pat = pattern.lower().strip()
+    tool_counts = _count_tool_versions(profiles)
+
+    # Group profiles by (level, base_dir) in search path priority order
+    grouped: list[tuple[str, str, list[Profile]]] = []
+    seen_ids: set[str] = set()
+
+    for lvl, pdir in get_profile_dirs():
+        if level != "all" and lvl != level:
+            continue
+        if not pdir.is_dir():
+            continue
+        resolved_pdir = pdir.resolve()
+        items: list[Profile] = []
+        for pid, prof in sorted(profiles.items()):
+            if pid in seen_ids or prof.level != lvl:
+                continue
+            try:
+                src_parent = Path(prof.source_path).resolve()
+                if resolved_pdir not in src_parent.parents:
+                    continue
+            except OSError:
+                continue
+            if pat and (
+                pat not in pid.lower()
+                and pat not in prof.name.lower()
+                and pat not in (prof.description or "").lower()
+            ):
+                continue
+            items.append(prof)
+            seen_ids.add(pid)
+        if items:
+            grouped.append((lvl, str(pdir), items))
+
+    if not grouped:
+        console.print(f"[dim]No profiles matching '{pattern}'.[/dim]")
+        return
+
+    total_shown = 0
+    for lvl, dir_str, items in grouped:
+        lvl_color = LEVEL_COLORS.get(lvl, "white")
+        lvl_icon = LEVEL_ICONS.get(lvl, "")
+        table = Table(
+            box=box.SIMPLE,
+            show_header=True,
+            border_style="dim",
+            expand=True,
+        )
+        table.add_column("", width=2, justify="center")
+        table.add_column("Module / Version", style="bold")
+        table.add_column("Flags", width=16)
+        table.add_column("Description", style="dim italic")
+
+        for prof in items:
+            total_shown += 1
+            is_loaded = prof.id in loaded
+            mark = "[bold green]●[/]" if is_loaded else "[dim]·[/]"
+            flags: list[str] = []
+            if is_loaded:
+                flags.append("[green]loaded[/]")
+            if prof.bundle:
+                flags.append("[magenta]bundle[/]")
+            elif prof.default and (prof.versioned_id or tool_counts.get(prof.name, 0) > 1):
+                flags.append("[cyan]default[/]")
+
+            table.add_row(
+                mark,
+                prof.id,
+                ", ".join(flags) if flags else "-",
+                prof.description or "-",
+            )
+
+        console.print(Panel(
+            table,
+            title=f"{lvl_icon} [{lvl_color}]{lvl}[/] — [dim]{dir_str}[/dim]",
+            border_style=lvl_color,
+            box=box.ROUNDED,
+        ))
+
+    console.print(
+        f"  [dim]Total: {total_shown} available | Loaded: {len(loaded)} "
+        f"(● = loaded, default = selected by bare tool name)[/dim]"
+    )
 
 
 @cli.command("show")
@@ -134,10 +264,15 @@ def show_profile(name: str) -> None:
 
     # Header
     header = Text()
-    header.append(f"{profile.name}", style="bold bright_white")
-    if profile.version:
+    header.append(f"{profile.id}", style="bold bright_white")
+    if profile.version and not profile.versioned_id:
         header.append(f" v{profile.version}", style="dim")
-    header.append(f"\n{profile.description}", style="italic")
+    if profile.default:
+        header.append("  (default)", style="cyan")
+    if profile.bundle:
+        header.append("  [bundle]", style="magenta")
+    if profile.description:
+        header.append(f"\n{profile.description}", style="italic")
 
     console.print(Panel(
         header,
@@ -196,6 +331,14 @@ def show_profile(name: str) -> None:
         for dep in profile.dependencies:
             tree.add(f"[magenta]{dep}[/magenta]")
         console.print(tree)
+        console.print()
+
+    # Conflicts
+    if profile.conflicts:
+        tree = Tree("⛔ [bold]Conflicts[/bold]")
+        for c in profile.conflicts:
+            tree.add(f"[red]{c}[/red]")
+        console.print(tree)
 
 
 @cli.command("load")
@@ -203,27 +346,29 @@ def show_profile(name: str) -> None:
 @click.option("--shell", "-s", type=click.Choice(list(SUPPORTED_SHELLS)),
               default=None, help="Target shell (defaults to config default_shell or bash).")
 @click.option("--dry-run", is_flag=True, help="Show what would be done.")
-def load_profiles(names: tuple[str, ...], shell: str | None, dry_run: bool) -> None:
-    """Load one or more profiles into the current shell."""
+@click.option("--quiet", "-q", is_flag=True, help="Suppress informational status messages.")
+def load_profiles(names: tuple[str, ...], shell: str | None, dry_run: bool, quiet: bool) -> None:
+    """Load one or more profiles (or tool/version, flow/bundle) into the current shell."""
     target_shell = _resolve_shell(shell)
     all_profiles = discover_profiles()
     loaded = get_loaded_profiles()
     to_load: list[Profile] = []
 
-    for name in names:
-        profile = all_profiles.get(name)
+    for spec in names:
+        profile = resolve_profile(spec, all_profiles)
         if not profile:
-            console.print(f"[red]✗ Profile '{name}' not found.[/red]")
+            console.print(f"[red]✗ Profile '{spec}' not found.[/red]")
             raise SystemExit(1)
 
-        if name in loaded:
-            console.print(f"[yellow]⚠ Profile '{name}' is already loaded.[/yellow]")
+        if profile.id in loaded:
+            if not quiet:
+                console.print(f"[yellow]⚠ Profile '{profile.id}' is already loaded.[/yellow]")
             continue
 
         try:
-            deps = resolve_dependencies(profile, all_profiles)
+            deps = resolve_dependencies(profile, all_profiles, loaded_ids=loaded)
             for dep in deps:
-                if dep.name not in [p.name for p in to_load] and dep.name not in loaded:
+                if dep.id not in [p.id for p in to_load] and dep.id not in loaded:
                     to_load.append(dep)
         except ValueError as e:
             console.print(f"[red]✗ {e}[/red]")
@@ -232,6 +377,11 @@ def load_profiles(names: tuple[str, ...], shell: str | None, dry_run: bool) -> N
     if not to_load:
         return
 
+    conflict_err = check_conflicts(to_load, loaded, all_profiles)
+    if conflict_err:
+        console.print(f"[red]✗ {conflict_err}[/red]")
+        raise SystemExit(1)
+
     script = generate_load_script(to_load, target_shell)
 
     if dry_run:
@@ -239,8 +389,9 @@ def load_profiles(names: tuple[str, ...], shell: str | None, dry_run: bool) -> N
     else:
         # Output to stdout for eval
         print(script)
-        for p in to_load:
-            console.print(f"[green]✓ Loaded:[/green] {p.name}")
+        if not quiet:
+            for p in to_load:
+                console.print(f"[green]✓ Loaded:[/green] {p.id}")
 
 
 @cli.command("unload")
@@ -248,30 +399,41 @@ def load_profiles(names: tuple[str, ...], shell: str | None, dry_run: bool) -> N
 @click.option("--shell", "-s", type=click.Choice(list(SUPPORTED_SHELLS)),
               default=None, help="Target shell (defaults to config default_shell or bash).")
 @click.option("--dry-run", is_flag=True, help="Show what would be done.")
-def unload_profiles(names: tuple[str, ...], shell: str | None, dry_run: bool) -> None:
-    """Unload one or more profiles from the current shell."""
+@click.option("--quiet", "-q", is_flag=True, help="Suppress informational status messages.")
+def unload_profiles(names: tuple[str, ...], shell: str | None, dry_run: bool, quiet: bool) -> None:
+    """Unload one or more profiles (by tool name, tool/version, or bundle)."""
     target_shell = _resolve_shell(shell)
     all_profiles = discover_profiles()
     loaded = get_loaded_profiles()
-    to_unload: list[Profile] = []
-    unloading_names: set[str] = set()
+    matched_ids: list[str] = []
 
-    for name in names:
-        if name not in loaded:
-            console.print(f"[yellow]⚠ Profile '{name}' is not loaded.[/yellow]")
+    for spec in names:
+        hits = match_loaded_profiles(spec, loaded, all_profiles)
+        if not hits:
+            if not quiet:
+                console.print(f"[yellow]⚠ Profile '{spec}' is not loaded.[/yellow]")
             continue
-        if name in unloading_names:
-            continue
-        profile = all_profiles.get(name) or Profile(name=name)
-        to_unload.append(profile)
-        unloading_names.add(name)
+        for hid in hits:
+            if hid not in matched_ids:
+                matched_ids.append(hid)
 
-    if not to_unload:
+    if not matched_ids:
         return
+
+    expanded_ids = expand_bundle_unloads(matched_ids, loaded, all_profiles)
+    unloading_set = set(expanded_ids)
+    to_unload: list[Profile] = []
+    for uid in expanded_ids:
+        prof = all_profiles.get(uid) or Profile(
+            name=uid.split("/", 1)[0] if "/" in uid else uid,
+            version=uid.split("/", 1)[1] if "/" in uid else "",
+            versioned_id="/" in uid,
+        )
+        to_unload.append(prof)
 
     remaining_profiles = [
         all_profiles[n] for n in loaded
-        if n not in unloading_names and n in all_profiles
+        if n not in unloading_set and n in all_profiles
     ]
     script = generate_unload_script(
         to_unload,
@@ -282,8 +444,173 @@ def unload_profiles(names: tuple[str, ...], shell: str | None, dry_run: bool) ->
         console.print(Panel(script, title="Dry Run", border_style="yellow"))
     else:
         print(script)
-        for p in to_unload:
-            console.print(f"[red]✗ Unloaded:[/red] {p.name}")
+        if not quiet:
+            for p in to_unload:
+                console.print(f"[red]✗ Unloaded:[/red] {p.id}")
+
+
+def _run_switch(
+    specs: tuple[str, ...],
+    shell: str | None,
+    dry_run: bool,
+    quiet: bool,
+) -> None:
+    """Shared implementation for 'ems switch' and 'ems swap'."""
+    if len(specs) not in (1, 2):
+        console.print("[red]✗ Usage: ems switch [OLD_PROFILE] NEW_PROFILE[/red]")
+        raise SystemExit(1)
+
+    target_shell = _resolve_shell(shell)
+    all_profiles = discover_profiles()
+    loaded = get_loaded_profiles()
+
+    new_spec = specs[-1]
+    new_profile = resolve_profile(new_spec, all_profiles)
+    if not new_profile:
+        console.print(f"[red]✗ Profile '{new_spec}' not found.[/red]")
+        raise SystemExit(1)
+
+    old_spec = specs[0] if len(specs) == 2 else new_profile.name
+    old_hits = match_loaded_profiles(old_spec, loaded, all_profiles)
+
+    if len(specs) == 2 and not old_hits:
+        console.print(f"[red]✗ Profile '{old_spec}' is not currently loaded.[/red]")
+        raise SystemExit(1)
+
+    if old_hits == [new_profile.id]:
+        if not quiet:
+            console.print(f"[yellow]⚠ Profile '{new_profile.id}' is already active.[/yellow]")
+        return
+
+    unloading_set = set(old_hits)
+    to_unload = [
+        all_profiles.get(uid) or Profile(
+            name=uid.split("/", 1)[0] if "/" in uid else uid,
+            version=uid.split("/", 1)[1] if "/" in uid else "",
+            versioned_id="/" in uid,
+        )
+        for uid in old_hits
+    ]
+    staying_ids = [lid for lid in loaded if lid not in unloading_set]
+    remaining_profiles = [all_profiles[n] for n in staying_ids if n in all_profiles]
+
+    try:
+        deps = resolve_dependencies(new_profile, all_profiles, loaded_ids=staying_ids)
+    except ValueError as e:
+        console.print(f"[red]✗ {e}[/red]")
+        raise SystemExit(1)
+
+    to_load = [dep for dep in deps if dep.id not in staying_ids]
+    conflict_err = check_conflicts(to_load, staying_ids, all_profiles)
+    if conflict_err:
+        console.print(f"[red]✗ {conflict_err}[/red]")
+        raise SystemExit(1)
+
+    script = generate_switch_script(
+        to_unload=to_unload,
+        to_load=to_load,
+        shell=target_shell,
+        remaining_profiles=remaining_profiles,
+    )
+    if dry_run:
+        console.print(Panel(script, title="Dry Run (Switch)", border_style="yellow"))
+    else:
+        print(script)
+        if not quiet:
+            if to_unload:
+                old_label = ", ".join(p.id for p in to_unload)
+                console.print(f"[cyan]↻ Switched:[/cyan] {old_label} → {new_profile.id}")
+            else:
+                for p in to_load:
+                    console.print(f"[green]✓ Loaded:[/green] {p.id}")
+
+
+@cli.command("switch")
+@click.argument("specs", nargs=-1, required=True)
+@click.option("--shell", "-s", type=click.Choice(list(SUPPORTED_SHELLS)),
+              default=None, help="Target shell.")
+@click.option("--dry-run", is_flag=True, help="Show what would be done.")
+@click.option("--quiet", "-q", is_flag=True, help="Suppress informational status messages.")
+def switch_profile(specs: tuple[str, ...], shell: str | None, dry_run: bool, quiet: bool) -> None:
+    """Switch active tool version (like 'module switch [old] new')."""
+    _run_switch(specs, shell, dry_run, quiet)
+
+
+@cli.command("swap")
+@click.argument("specs", nargs=-1, required=True)
+@click.option("--shell", "-s", type=click.Choice(list(SUPPORTED_SHELLS)),
+              default=None, help="Target shell.")
+@click.option("--dry-run", is_flag=True, help="Show what would be done.")
+@click.option("--quiet", "-q", is_flag=True, help="Suppress informational status messages.")
+def swap_profile(specs: tuple[str, ...], shell: str | None, dry_run: bool, quiet: bool) -> None:
+    """Alias for 'ems switch' (like 'module swap [old] new')."""
+    _run_switch(specs, shell, dry_run, quiet)
+
+
+@cli.command("purge")
+@click.option("--shell", "-s", type=click.Choice(list(SUPPORTED_SHELLS)),
+              default=None, help="Target shell.")
+@click.option("--dry-run", is_flag=True, help="Show what would be done.")
+@click.option("--quiet", "-q", is_flag=True, help="Suppress informational status messages.")
+def purge_profiles(shell: str | None, dry_run: bool, quiet: bool) -> None:
+    """Unload all currently loaded profiles (like 'module purge')."""
+    target_shell = _resolve_shell(shell)
+    all_profiles = discover_profiles()
+    loaded = get_loaded_profiles()
+    if not loaded:
+        if not quiet:
+            console.print("[dim]No profiles currently loaded.[/dim]")
+        return
+
+    to_unload: list[Profile] = []
+    for uid in reversed(loaded):
+        prof = all_profiles.get(uid) or Profile(
+            name=uid.split("/", 1)[0] if "/" in uid else uid,
+            version=uid.split("/", 1)[1] if "/" in uid else "",
+            versioned_id="/" in uid,
+        )
+        to_unload.append(prof)
+
+    script = generate_unload_script(to_unload, target_shell, remaining_profiles=[])
+    if dry_run:
+        console.print(Panel(script, title="Dry Run (Purge)", border_style="yellow"))
+    else:
+        print(script)
+        if not quiet:
+            console.print(f"[red]✗ Purged {len(to_unload)} profile(s):[/red] {', '.join(p.id for p in to_unload)}")
+
+
+@cli.command("use")
+@click.argument("directory", required=False)
+@click.option("--append", "-a", is_flag=True, help="Append instead of prepending to EMS_PATH.")
+@click.option("--shell", "-s", type=click.Choice(list(SUPPORTED_SHELLS)),
+              default=None, help="Target shell.")
+def use_path(directory: str | None, append: bool, shell: str | None) -> None:
+    """Add a directory to EMS_PATH in current shell (like 'module use <dir>')."""
+    if not directory:
+        _print_search_paths()
+        return
+
+    target_dir = Path(directory).expanduser().resolve()
+    if not target_dir.is_dir():
+        console.print(f"[red]✗ Directory not found: {target_dir}[/red]")
+        raise SystemExit(1)
+
+    target_shell = _resolve_shell(shell)
+    print(generate_use_script(str(target_dir), target_shell, append=append))
+    console.print(f"[green]✓ Using profile path:[/green] {target_dir}")
+
+
+@cli.command("unuse")
+@click.argument("directory", required=True)
+@click.option("--shell", "-s", type=click.Choice(list(SUPPORTED_SHELLS)),
+              default=None, help="Target shell.")
+def unuse_path(directory: str, shell: str | None) -> None:
+    """Remove a directory from EMS_PATH in current shell (like 'module unuse <dir>')."""
+    target_dir = Path(directory).expanduser().resolve()
+    target_shell = _resolve_shell(shell)
+    print(generate_unuse_script(str(target_dir), target_shell))
+    console.print(f"[yellow]✗ Unused profile path:[/yellow] {target_dir}")
 
 
 @cli.command("loaded")
@@ -308,19 +635,20 @@ def loaded_profiles() -> None:
     table.add_column("Level")
     table.add_column("Description", style="dim italic")
 
-    for i, name in enumerate(loaded, 1):
-        profile = all_profiles.get(name)
+    for i, pid in enumerate(loaded, 1):
+        profile = all_profiles.get(pid) or resolve_profile(pid, all_profiles)
         if profile:
             level_color = LEVEL_COLORS.get(profile.level, "white")
+            label = f"{pid} [magenta](bundle)[/]" if profile.bundle else pid
             table.add_row(
                 str(i),
-                name,
+                label,
                 profile.version or "-",
                 f"[{level_color}]{profile.level}[/]",
                 profile.description or "-",
             )
         else:
-            table.add_row(str(i), name, "-", "[red]unknown[/]", "Profile definition not found")
+            table.add_row(str(i), pid, "-", "[red]unknown[/]", "Profile definition not found")
 
     console.print(table)
 
@@ -340,10 +668,10 @@ def check(names: tuple[str, ...], timeout: float, check_all: bool) -> None:
         targets = list(all_profiles.values())
     elif names:
         targets = []
-        for name in names:
-            profile = all_profiles.get(name)
+        for spec in names:
+            profile = resolve_profile(spec, all_profiles)
             if not profile:
-                console.print(f"[red]✗ Profile '{name}' not found.[/red]")
+                console.print(f"[red]✗ Profile '{spec}' not found.[/red]")
                 raise SystemExit(1)
             targets.append(profile)
     else:
@@ -358,6 +686,17 @@ def check(names: tuple[str, ...], timeout: float, check_all: bool) -> None:
 
     for profile in targets:
         report = check_profile(profile, timeout)
+        report.profile_name = profile.id
+        # For bundle profiles without local tools/licenses, verify all dependencies resolve
+        if profile.bundle and report.total == 0:
+            for dep_spec in profile.dependencies:
+                dep = resolve_profile(dep_spec, all_profiles)
+                report.results.append(CheckResult(
+                    category="dependency",
+                    target=dep_spec,
+                    passed=dep is not None,
+                    message=f"Resolved to {dep.id}" if dep else f"Missing dependency: {dep_spec}",
+                ))
         _print_check_report(report)
         if not report.passed:
             has_failure = True
@@ -527,10 +866,10 @@ def shell_eval_bridge(target_shell: str, args: tuple[str, ...]) -> None:
     """Internal bridge for csh/tcsh alias evaluation."""
     has_help = "--help" in args or "-h" in args
     has_dry_run = "--dry-run" in args
-    is_load_or_unload = bool(args) and args[0] in ("load", "unload")
+    is_env_cmd = bool(args) and args[0] in EVAL_SUBCOMMANDS
 
     forward_args = list(args)
-    if is_load_or_unload and not has_help:
+    if is_env_cmd and not has_help:
         has_explicit_shell = any(
             a in ("--shell", "-s") or a.startswith("--shell=")
             for a in forward_args
@@ -538,7 +877,7 @@ def shell_eval_bridge(target_shell: str, args: tuple[str, ...]) -> None:
         if not has_explicit_shell:
             forward_args.extend(["--shell", target_shell])
 
-    is_eval_cmd = is_load_or_unload and not has_help and not has_dry_run
+    is_eval_cmd = is_env_cmd and not has_help and not has_dry_run
 
     orig_stdout = sys.stdout
     try:
@@ -611,35 +950,45 @@ def create_profile(name: str, level: str) -> None:
     else:
         target_dir = get_user_profile_dir()
 
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target_file = target_dir / f"{name}.yaml"
+    if "/" in name:
+        tool_part, ver_part = name.split("/", 1)
+        target_dir = target_dir / tool_part
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_file = target_dir / f"{ver_part}.yaml"
+        default_ver = ver_part
+        tool_base_name = tool_part
+    else:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_file = target_dir / f"{name}.yaml"
+        default_ver = "1.0"
+        tool_base_name = name
 
     if target_file.exists():
         console.print(f"[red]✗ Profile '{name}' already exists at {target_file}[/red]")
         raise SystemExit(1)
 
     # Interactive prompts
-    version = click.prompt("Version", default="1.0")
+    version = click.prompt("Version", default=default_ver)
     description = click.prompt("Description", default="")
-    tool_path = click.prompt("Tool base path", default=f"/opt/eda/{name}")
-    executable = click.prompt("Main executable", default=name)
+    tool_path = click.prompt("Tool base path", default=f"/opt/eda/{tool_base_name}/{version}")
+    executable = click.prompt("Main executable", default=tool_base_name)
     lic_server = click.prompt("License server (empty to skip)", default="")
     lic_port = click.prompt("License port", default="27000") if lic_server else "27000"
 
     # Generate YAML
     import yaml
     profile_data = {
-        "name": name,
+        "name": tool_base_name,
         "version": version,
         "description": description,
         "tools": {
-            name: {
+            tool_base_name: {
                 "path": f"{tool_path}/bin",
                 "executable": executable,
             }
         },
         "environment": {
-            f"{name.upper()}_HOME": tool_path,
+            f"{tool_base_name.upper()}_HOME": tool_path,
             "PATH": {"prepend": [f"{tool_path}/bin"]},
         },
         "dependencies": [],

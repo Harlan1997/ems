@@ -4,8 +4,10 @@ A CLI tool for managing EDA (Electronic Design Automation) tool environments, in
 
 ## Features
 
-- **YAML-based profiles** — Declarative configuration for EDA tools, env vars, and licenses
-- **Four-level hierarchy** — System → Team → Project → User, with smart override semantics
+- **Multi-version & default resolution** — Organize tools as `<tool>/<version>.yaml` with `.default` markers (`ems load vcs` loads default; `ems load vcs/X-2025.06` pins version)
+- **CAD flow bundles (`flow/*`)** — Define matched EDA tool suites (e.g. `flow/dv`, `flow/signoff`) with one-command load/unload
+- **Full `module`-like workflow** — `avail`, `load`, `unload`, `switch`/`swap`, `purge`, `use`/`unuse`, and automatic conflict blocking
+- **Four-level hierarchy + `EMS_PATH`** — System → Team → Project → User → Dynamic `ems use` paths
 - **Dependency resolution** — Profiles can depend on other profiles (topological sort)
 - **Health checks** — Validate tool paths and license server connectivity
 - **Shell integration** — Works with bash, zsh, tcsh/csh, and fish via `eval`-based env modification
@@ -54,23 +56,27 @@ ems init
 ems init --level team -p /shared/eda/soc_team/profiles --register
 ```
 
-### 3. List Available Profiles
+### 3. Browse Available Tools & Versions (`avail` / `list`)
 
 ```bash
-ems list
+ems avail                 # grouped by level/path (like 'module avail')
+ems avail vcs             # filter by tool or flow
 ems list --level system
-ems list --level team
-ems list --level project
-ems list --level user
 ```
 
-### 4. Load / Unload Profiles
+### 4. Load / Switch / Purge / Use (CAD Module Workflow)
 
 ```bash
-ems load synopsys_vcs
-ems load cadence_xcelium mentor_questa   # load multiple
-ems loaded                                # show what's loaded
-ems unload synopsys_vcs
+ems load vcs                        # loads default version (e.g. vcs/X-2025.06)
+ems load vcs/2023.09                # loads specific version (blocks on version conflict)
+ems switch vcs/2023.09              # hot-swap active vcs version in current shell
+ems swap vcs/2023.09 vcs/X-2025.06  # explicit 2-arg swap
+ems load flow/dv                    # load matched CAD suite (SCL + VCS + Verdi + FSDB PLI)
+ems loaded                          # show active tools/bundles
+ems unload flow/dv                  # unload bundle and unused member tools
+ems purge                           # unload everything (like 'module purge')
+ems use /proj/chip_a/cad/profiles   # mount extra profile tree in current shell
+ems unuse /proj/chip_a/cad/profiles # unmount profile tree
 ```
 
 ### 5. Inspect a Profile
@@ -183,25 +189,31 @@ ems config --set -k team_profile_dir -v /nfs/soc_team/ems/profiles
 | `EMS_SYSTEM_DIR`      | Override system profile directory                         |
 | `EMS_TEAM_DIR`        | Override team profile directory (`:`-separated supported) |
 | `EMS_USER_DIR`        | Override user profile directory                           |
+| `EMS_PATH`            | Session profile directories added via `ems use`           |
 | `EMS_CONFIG`          | Override config file path                                 |
 | `EMS_LOADED_PROFILES` | Tracks currently loaded profiles (auto)                   |
 
 ## CLI Reference
 
-| Command                        | Description                                  |
-|--------------------------------|----------------------------------------------|
-| `ems list [-l LEVEL]`          | List available profiles                      |
-| `ems show <name>`              | Show profile details                         |
-| `ems load <name> [...]`        | Load profile(s) into current shell           |
-| `ems unload <name> [...]`      | Unload profile(s) from current shell         |
-| `ems loaded`                   | Show currently loaded profiles               |
-| `ems check [name] [--all]`     | Run health checks                            |
-| `ems init [-p PATH]`           | Initialize project .ems/ directory           |
-| `ems create <name> [-l LEVEL]` | Create new profile interactively             |
-| `ems search <keyword>`         | Search profiles by name/description          |
-| `ems shell-init <shell>`       | Output shell integration script              |
-| `ems config [--set -k KEY -v]` | Show or modify EMS configuration             |
-| `ems --version`                | Show version                                 |
+| Command                              | Description                                         |
+|--------------------------------------|-----------------------------------------------------|
+| `ems avail [pattern] [-l LEVEL]`     | Show available tools, versions, defaults & bundles  |
+| `ems list [-l LEVEL]`                | List available profiles in flat table               |
+| `ems show <tool[/ver]>`              | Show profile details, dependencies & conflicts      |
+| `ems load [-q] <tool[/ver]> [...]`   | Load profile(s) or flow bundle(s) into shell        |
+| `ems unload [-q] <tool[/ver]> [...]` | Unload profile(s) or flow bundle(s) from shell      |
+| `ems switch [-q] [old] <new>`        | Hot-swap tool version (`ems swap` alias supported)  |
+| `ems purge [-q]`                     | Unload all active profiles (`module purge`)         |
+| `ems use [dir] [--append]`           | Add directory to `EMS_PATH` (or show search paths)  |
+| `ems unuse <dir>`                    | Remove directory from `EMS_PATH`                    |
+| `ems loaded`                         | Show currently loaded profiles                      |
+| `ems check [name] [--all]`           | Run health checks on tools, licenses & bundles      |
+| `ems init [-l project\|team] [-p]`   | Initialize project `.ems/` or team directory        |
+| `ems create <tool[/ver]> [-l LEVEL]` | Create new profile interactively                    |
+| `ems search <keyword>`               | Search profiles by name/version/description         |
+| `ems shell-init <shell>`             | Output shell integration (`bash/zsh/tcsh/csh/fish`) |
+| `ems config [--set -k KEY -v]`       | Show or modify EMS configuration                    |
+| `ems --version`                      | Show version                                        |
 
 ## Running Tests
 

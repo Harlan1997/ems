@@ -289,3 +289,199 @@ echo "HISTCHARS=$histchars:q"
         assert lines["AFTER2_LOADED_SET"] == "0"
         assert lines["HISTCHARS"] == "!^"
         assert "MISSING_FAILED_OK" in res.stdout
+
+
+def _setup_cad_tree_profiles(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Set up multi-version tree profiles, flow bundle, and an extra 'ems use' repo."""
+    bin_dir, _ = _setup_test_profiles(tmp_path)
+    sys_dir = tmp_path / "cad_sys"
+    extra_use_dir = tmp_path / "cad_project_use"
+
+    for d in (
+        sys_dir / "scl",
+        sys_dir / "vcs",
+        sys_dir / "verdi",
+        sys_dir / "flow",
+        extra_use_dir / "custom_ip",
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+    (sys_dir / "scl" / "2026.03.yaml").write_text(yaml.dump({
+        "description": "Synopsys SCL",
+        "environment": {"SCL_HOME": "/cad/scl/2026.03"},
+        "license": {
+            "type": "synopsyslmd",
+            "server": "localhost",
+            "port": 2700,
+            "env_var": "SNPSLMD_LICENSE_FILE",
+            "value": "2700@localhost",
+        },
+    }))
+    (sys_dir / "vcs" / "2023.09.yaml").write_text(yaml.dump({
+        "description": "VCS 2023.09",
+        "environment": {
+            "VCS_HOME": "/cad/vcs/2023.09",
+            "PATH": {"prepend": ["/cad/vcs/2023.09/bin"]},
+        },
+        "dependencies": ["scl"],
+    }))
+    (sys_dir / "vcs" / "X-2025.06.yaml").write_text(yaml.dump({
+        "description": "VCS X-2025.06",
+        "environment": {
+            "VCS_HOME": "/cad/vcs/X-2025.06",
+            "PATH": {"prepend": ["/cad/vcs/X-2025.06/bin"]},
+        },
+        "dependencies": ["scl"],
+    }))
+    (sys_dir / "vcs" / ".default").write_text("X-2025.06\n")
+
+    (sys_dir / "verdi" / "X-2025.06-SP1.yaml").write_text(yaml.dump({
+        "description": "Verdi X-2025.06-SP1",
+        "environment": {
+            "VERDI_HOME": "/cad/verdi/X-2025.06-SP1",
+            "NOVAS_HOME": "/cad/verdi/X-2025.06-SP1",
+        },
+        "dependencies": ["scl"],
+    }))
+
+    (sys_dir / "flow" / "dv.yaml").write_text(yaml.dump({
+        "description": "RTL DV Flow Suite",
+        "bundle": True,
+        "dependencies": ["scl/2026.03", "vcs/X-2025.06", "verdi/X-2025.06-SP1"],
+    }))
+
+    (extra_use_dir / "custom_ip" / "1.2.yaml").write_text(yaml.dump({
+        "description": "Custom Tapeout IP Env",
+        "environment": {"CUSTOM_IP_HOME": "/proj/ip/1.2"},
+    }))
+
+    return bin_dir, sys_dir, extra_use_dir
+
+
+@pytest.mark.skipif(BASH_BIN is None, reason="bash not available")
+class TestCadModuleWorkflowBash:
+    def test_multiversion_switch_bundle_purge_use_in_bash(self, tmp_path):
+        bin_dir, sys_dir, extra_use_dir = _setup_cad_tree_profiles(tmp_path)
+        env = _base_env(tmp_path, bin_dir, tmp_path / "empty_user")
+        env["EMS_SYSTEM_DIR"] = str(sys_dir)
+        env["EMS_TEAM_DIR"] = str(tmp_path / "empty_team")
+        env.pop("EMS_PATH", None)
+
+        script = f'''
+set -e
+eval "$(ems shell-init bash)"
+
+ems avail >/dev/null
+ems load -q flow/dv
+echo "FLOW_VCS=$VCS_HOME"
+echo "FLOW_VERDI=$VERDI_HOME"
+echo "FLOW_LOADED=$EMS_LOADED_PROFILES"
+
+# Direct load of conflicting vcs version must fail
+if ems load vcs/2023.09 2>/dev/null; then
+    echo "CONFLICT_NOT_CAUGHT"
+    exit 1
+fi
+
+# Hot-switch vcs version via ems switch
+ems switch -q vcs/2023.09
+echo "SWITCHED_VCS=$VCS_HOME"
+echo "SWITCHED_LOADED=$EMS_LOADED_PROFILES"
+
+# Dynamic ems use / unuse
+ems use "{extra_use_dir}"
+ems load -q custom_ip
+echo "CUSTOM_IP=$CUSTOM_IP_HOME"
+ems unuse "{extra_use_dir}"
+echo "EMS_PATH_AFTER_UNUSE=${{EMS_PATH:-<unset>}}"
+
+# Purge everything
+ems purge -q
+echo "AFTER_PURGE_VCS=${{VCS_HOME:-<unset>}}"
+echo "AFTER_PURGE_VERDI=${{VERDI_HOME:-<unset>}}"
+echo "AFTER_PURGE_LOADED=${{EMS_LOADED_PROFILES:-<unset>}}"
+'''
+        res = subprocess.run(
+            [BASH_BIN, "-c", script],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        lines = dict(l.split("=", 1) for l in res.stdout.splitlines() if "=" in l)
+        assert lines["FLOW_VCS"] == "/cad/vcs/X-2025.06"
+        assert lines["FLOW_VERDI"] == "/cad/verdi/X-2025.06-SP1"
+        assert lines["FLOW_LOADED"] == "scl/2026.03:vcs/X-2025.06:verdi/X-2025.06-SP1:flow/dv"
+        assert lines["SWITCHED_VCS"] == "/cad/vcs/2023.09"
+        assert "vcs/2023.09" in lines["SWITCHED_LOADED"]
+        assert "vcs/X-2025.06" not in lines["SWITCHED_LOADED"]
+        assert lines["CUSTOM_IP"] == "/proj/ip/1.2"
+        assert lines["EMS_PATH_AFTER_UNUSE"] == "<unset>"
+        assert lines["AFTER_PURGE_VCS"] == "<unset>"
+        assert lines["AFTER_PURGE_VERDI"] == "<unset>"
+        assert lines["AFTER_PURGE_LOADED"] == "<unset>"
+
+
+@pytest.mark.skipif(TCSH_BIN is None, reason="tcsh not available")
+class TestCadModuleWorkflowTcsh:
+    def test_multiversion_switch_bundle_purge_use_in_tcsh(self, tmp_path):
+        bin_dir, sys_dir, extra_use_dir = _setup_cad_tree_profiles(tmp_path)
+        env = _base_env(tmp_path, bin_dir, tmp_path / "empty_user")
+        env["EMS_SYSTEM_DIR"] = str(sys_dir)
+        env["EMS_TEAM_DIR"] = str(tmp_path / "empty_team")
+        env.pop("EMS_PATH", None)
+
+        script = f'''
+set histchars = "\\!^"
+eval "`\\ems shell-init tcsh`"
+
+ems avail
+if ( $status != 0 ) exit 1
+
+ems load -q flow/dv
+if ( $status != 0 ) exit 1
+echo "FLOW_VCS=$VCS_HOME"
+echo "FLOW_VERDI=$VERDI_HOME"
+echo "FLOW_LOADED=$EMS_LOADED_PROFILES"
+
+ems load vcs/2023.09
+if ( $status == 0 ) exit 1
+
+ems switch -q vcs/2023.09
+if ( $status != 0 ) exit 1
+echo "SWITCHED_VCS=$VCS_HOME"
+echo "SWITCHED_LOADED=$EMS_LOADED_PROFILES"
+
+ems use "{extra_use_dir}"
+if ( $status != 0 ) exit 1
+ems load -q custom_ip
+if ( $status != 0 ) exit 1
+echo "CUSTOM_IP=$CUSTOM_IP_HOME"
+ems unuse "{extra_use_dir}"
+echo "EMS_PATH_SET=$?EMS_PATH"
+
+ems purge -q
+if ( $status != 0 ) exit 1
+echo "AFTER_PURGE_VCS_SET=$?VCS_HOME"
+echo "AFTER_PURGE_LOADED_SET=$?EMS_LOADED_PROFILES"
+'''
+        res = subprocess.run(
+            [TCSH_BIN, "-c", script],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        lines = dict(l.split("=", 1) for l in res.stdout.splitlines() if "=" in l)
+        assert lines["FLOW_VCS"] == "/cad/vcs/X-2025.06"
+        assert lines["FLOW_VERDI"] == "/cad/verdi/X-2025.06-SP1"
+        assert lines["FLOW_LOADED"] == "scl/2026.03:vcs/X-2025.06:verdi/X-2025.06-SP1:flow/dv"
+        assert lines["SWITCHED_VCS"] == "/cad/vcs/2023.09"
+        assert "vcs/2023.09" in lines["SWITCHED_LOADED"]
+        assert "vcs/X-2025.06" not in lines["SWITCHED_LOADED"]
+        assert lines["CUSTOM_IP"] == "/proj/ip/1.2"
+        assert lines["EMS_PATH_SET"] == "0"
+        assert lines["AFTER_PURGE_VCS_SET"] == "0"
+        assert lines["AFTER_PURGE_LOADED_SET"] == "0"

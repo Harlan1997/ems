@@ -36,33 +36,72 @@ class LicenseConfig:
 
 @dataclass
 class Profile:
-    """An EDA tool profile."""
+    """An EDA tool or CAD flow profile."""
     name: str
     version: str = ""
     description: str = ""
-    level: str = "user"  # system | team | project | user
+    level: str = "user"  # system | team | project | use | user
     source_path: str = ""
     tools: list[ToolEntry] = field(default_factory=list)
     env_vars: list[EnvVar] = field(default_factory=list)
     license: Optional[LicenseConfig] = None
     dependencies: list[str] = field(default_factory=list)
+    conflicts: list[str] = field(default_factory=list)
+    default: bool = False
+    bundle: bool = False
+    versioned_id: bool = False
+
+    @property
+    def id(self) -> str:
+        """Canonical profile identifier used in EMS_LOADED_PROFILES."""
+        if self.versioned_id and self.version:
+            return f"{self.name}/{self.version}"
+        return self.name
+
+    @property
+    def display_name(self) -> str:
+        """Tool/version display string."""
+        if self.version and (self.versioned_id or "/" not in self.name):
+            return f"{self.name}/{self.version}" if self.versioned_id else self.name
+        return self.name
 
 
-def parse_profile(filepath: Path, level: str = "user") -> Profile:
-    """Parse a YAML profile file into a Profile object."""
+def parse_profile(
+    filepath: Path,
+    level: str = "user",
+    tool_namespace: Optional[str] = None,
+) -> Profile:
+    """Parse a YAML profile file into a Profile object.
+
+    Supports both flat files (<dir>/<name>.yaml) and tree layout
+    (<dir>/<tool>/<version>.yaml where tool_namespace=<tool>).
+    """
     with open(filepath, 'r') as f:
         data = yaml.safe_load(f)
 
-    if not data:
-        raise ValueError(f"Empty profile: {filepath}")
+    if not data or not isinstance(data, dict):
+        raise ValueError(f"Empty or invalid profile: {filepath}")
 
-    name = data.get('name', filepath.stem)
+    versioned_id = tool_namespace is not None
+    raw_name = str(data.get('name', tool_namespace or filepath.stem))
+    raw_version = str(data.get('version', filepath.stem if tool_namespace else ''))
+
+    if "/" in raw_name:
+        split_name, split_ver = raw_name.split("/", 1)
+        raw_name = split_name
+        if not data.get('version'):
+            raw_version = split_ver
+        versioned_id = True
+
     profile = Profile(
-        name=name,
-        version=str(data.get('version', '')),
+        name=raw_name,
+        version=raw_version,
         description=data.get('description', ''),
         level=level,
         source_path=str(filepath),
+        default=bool(data.get('default', False)),
+        bundle=bool(data.get('bundle', False)),
+        versioned_id=versioned_id,
     )
 
     # Parse tools
@@ -105,7 +144,8 @@ def parse_profile(filepath: Path, level: str = "user") -> Profile:
             value=lic_data.get('value', ''),
         )
 
-    # Parse dependencies
-    profile.dependencies = data.get('dependencies', [])
+    # Parse dependencies and conflicts
+    profile.dependencies = [str(d) for d in (data.get('dependencies', []) or [])]
+    profile.conflicts = [str(c) for c in (data.get('conflicts', []) or [])]
 
     return profile

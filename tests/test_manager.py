@@ -4,7 +4,13 @@ from pathlib import Path
 import pytest
 import yaml
 
-from ems.manager import discover_profiles, resolve_dependencies
+from ems.manager import (
+    check_conflicts,
+    discover_profiles,
+    expand_bundle_unloads,
+    resolve_dependencies,
+    resolve_profile,
+)
 from ems.profile import Profile
 
 
@@ -212,3 +218,93 @@ class TestResolveDependencies:
         p = Profile(name="p", dependencies=["missing"])
         with pytest.raises(ValueError, match="not found"):
             resolve_dependencies(p, {"p": p})
+
+
+class TestMultiVersionAndBundles:
+    def _create_tree_profile(self, root: Path, tool: str, ver: str, **kwargs) -> Path:
+        tdir = root / tool
+        tdir.mkdir(parents=True, exist_ok=True)
+        fp = tdir / f"{ver}.yaml"
+        with open(fp, "w") as f:
+            yaml.dump({"description": f"{tool} {ver}", **kwargs}, f)
+        return fp
+
+    def test_tree_discovery_and_default_override_by_project(self, tmp_path, monkeypatch):
+        sys_dir = tmp_path / "sys"
+        proj_root = tmp_path / "chip_proj"
+        proj_profiles = proj_root / ".ems" / "profiles"
+        sys_dir.mkdir()
+        proj_profiles.mkdir(parents=True)
+
+        self._create_tree_profile(sys_dir, "vcs", "2023.09")
+        self._create_tree_profile(sys_dir, "vcs", "X-2025.06")
+        (sys_dir / "vcs" / ".default").write_text("X-2025.06\n")
+
+        monkeypatch.setenv("EMS_CONFIG", str(tmp_path / "no_cfg.yaml"))
+        monkeypatch.setenv("EMS_SYSTEM_DIR", str(sys_dir))
+        monkeypatch.setenv("EMS_TEAM_DIR", str(tmp_path / "no_team"))
+        monkeypatch.setenv("EMS_USER_DIR", str(tmp_path / "no_user"))
+        monkeypatch.delenv("EMS_PATH", raising=False)
+        monkeypatch.chdir(proj_root)
+
+        catalog = discover_profiles()
+        assert "vcs/2023.09" in catalog
+        assert "vcs/X-2025.06" in catalog
+        assert resolve_profile("vcs", catalog).id == "vcs/X-2025.06"
+
+        # Project pins default vcs to 2023.09 using just .ems/profiles/vcs/.default
+        (proj_profiles / "vcs").mkdir()
+        (proj_profiles / "vcs" / ".default").write_text("2023.09\n")
+
+        catalog2 = discover_profiles()
+        assert resolve_profile("vcs", catalog2).id == "vcs/2023.09"
+        assert resolve_profile("vcs/X-2025.06", catalog2).id == "vcs/X-2025.06"
+
+    def test_version_and_explicit_conflicts(self):
+        v1 = Profile(name="vcs", version="2023.09", versioned_id=True)
+        v2 = Profile(name="vcs", version="X-2025.06", versioned_id=True)
+        xrun = Profile(name="xcelium", version="23.09", versioned_id=True, conflicts=["vcs"])
+        catalog = {p.id: p for p in (v1, v2, xrun)}
+
+        err_ver = check_conflicts([v1], ["vcs/X-2025.06"], catalog)
+        assert err_ver is not None and "ems switch" in err_ver
+
+        err_exp = check_conflicts([xrun], ["vcs/X-2025.06"], catalog)
+        assert err_exp is not None and "conflicts" in err_exp
+
+    def test_bundle_coexistence_and_smart_unload(self):
+        scl = Profile(name="scl", version="2026.03", versioned_id=True)
+        vcs = Profile(name="vcs", version="X-2025.06", versioned_id=True, dependencies=["scl"])
+        verdi = Profile(name="verdi", version="X-2025.06-SP1", versioned_id=True, dependencies=["scl"])
+        spy = Profile(name="spyglass", version="X-2025.06", versioned_id=True, dependencies=["scl"])
+        flow_dv = Profile(
+            name="flow",
+            version="dv",
+            versioned_id=True,
+            bundle=True,
+            dependencies=["scl/2026.03", "vcs/X-2025.06", "verdi/X-2025.06-SP1"],
+        )
+        flow_lint = Profile(
+            name="flow",
+            version="signoff",
+            versioned_id=True,
+            bundle=True,
+            dependencies=["scl/2026.03", "spyglass/X-2025.06"],
+        )
+        catalog = {p.id: p for p in (scl, vcs, verdi, spy, flow_dv, flow_lint)}
+
+        # Two bundles under 'flow/*' do not conflict with each other
+        assert check_conflicts([flow_lint], ["flow/dv"], catalog) is None
+
+        # Suppose both flow/dv and spyglass/X-2025.06 are loaded; unloading flow/dv
+        # must unload flow/dv, vcs, and verdi, while keeping scl (still needed by spyglass)!
+        loaded = [
+            "scl/2026.03",
+            "vcs/X-2025.06",
+            "verdi/X-2025.06-SP1",
+            "flow/dv",
+            "spyglass/X-2025.06",
+        ]
+        unloaded = expand_bundle_unloads(["flow/dv"], loaded, catalog)
+        assert set(unloaded) == {"flow/dv", "vcs/X-2025.06", "verdi/X-2025.06-SP1"}
+        assert "scl/2026.03" not in unloaded
